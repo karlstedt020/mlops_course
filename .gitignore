@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Models and artifacts (generated at runtime)
+models/*.pkl
+storage/raw/
+storage/predictions/
+
+# Evidently workspace
+evidently_workspace/
+
+# Logs
+*.log
+
+# Environment variables
+.env
+.env.*
+
+# Distribution
+dist/
+build/
+*.egg-info/

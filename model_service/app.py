@@ -2,6 +2,7 @@ import os
 import pickle
 import logging
 from typing import List, Dict, Any, Optional
+from datetime import datetime
 
 import numpy as np
 import uvicorn
@@ -13,6 +14,11 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, f1_score, classification_report
+
+from evidently import ColumnMapping
+from evidently.report import Report
+from evidently.metric_preset import DataDriftPreset, DataQualityPreset
+from evidently.ui.workspace import Workspace, Project
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +32,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 STORAGE_RAW = os.path.join(BASE_DIR, "storage", "raw")
 STORAGE_PRED = os.path.join(BASE_DIR, "storage", "predictions")
+EVIDENTLY_WORKSPACE = os.environ.get("EVIDENTLY_WORKSPACE", os.path.join(BASE_DIR, "evidently_workspace"))
+DRIFT_THRESHOLD = 0.3
 
 CATEGORICAL_COLS = ["Gender", "Internet_Access", "Part_Time_Job", "Scholarship", "Semester", "Department", "Parental_Education"]
 NUMERIC_COLS = ["Age", "Family_Income", "Study_Hours_per_Day", "Attendance_Rate",
@@ -44,7 +52,87 @@ model_state = {
     "best_model_name": None,
     "metrics_history": [],
     "batch_count": 0,
+    "reference_data": None,
+    "evidently_project": None,
 }
+
+# Evidently column mapping
+column_mapping = ColumnMapping(
+    numerical_features=NUMERIC_COLS,
+    categorical_features=CATEGORICAL_COLS,
+)
+
+
+def init_evidently_workspace() -> Project:
+    """Initialize Evidently workspace and project for monitoring."""
+    os.makedirs(EVIDENTLY_WORKSPACE, exist_ok=True)
+    workspace = Workspace.create(EVIDENTLY_WORKSPACE)
+
+    project = workspace.create_project("Student Dropout Monitoring")
+    project.description = "Data drift and quality monitoring for student dropout prediction"
+    project.save()
+
+    logger.info(f"Initialized Evidently workspace at {EVIDENTLY_WORKSPACE}")
+    return project
+
+
+def compute_reference_stats(df: pd.DataFrame) -> Dict[str, Any]:
+    """Compute statistics of reference (training) data for drift detection."""
+    stats = {"numeric": {}, "categorical": {}}
+
+    for col in NUMERIC_COLS:
+        if col in df.columns:
+            stats["numeric"][col] = {
+                "mean": float(df[col].mean()),
+                "std": float(df[col].std()),
+                "min": float(df[col].min()),
+                "max": float(df[col].max()),
+            }
+
+    for col in CATEGORICAL_COLS:
+        if col in df.columns:
+            stats["categorical"][col] = df[col].value_counts(normalize=True).to_dict()
+
+    return stats
+
+
+def check_data_drift(reference_df: pd.DataFrame, current_df: pd.DataFrame, batch_id: int) -> Dict[str, Any]:
+    """Check for data drift between reference and current batch data."""
+    report = Report(metrics=[DataDriftPreset()])
+    report.run(reference_data=reference_df, current_data=current_df, column_mapping=column_mapping)
+
+    result = report.as_dict()
+    drift_summary = {"batch_id": batch_id, "drifted_columns": [], "drift_detected": False}
+
+    metrics = result.get("metrics", [])
+    for metric in metrics:
+        metric_result = metric.get("result", {})
+        if "drift_by_columns" in metric_result:
+            for col_name, col_data in metric_result["drift_by_columns"].items():
+                if col_data.get("drift_detected", False):
+                    drift_summary["drifted_columns"].append({
+                        "column": col_name,
+                        "drift_score": col_data.get("drift_score", 0),
+                        "stattest_name": col_data.get("stattest_name", ""),
+                    })
+        if metric_result.get("dataset_drift", False):
+            drift_summary["drift_detected"] = True
+
+    return drift_summary, report
+
+
+def save_evidently_report(report: Report, batch_id: int, report_type: str = "drift"):
+    """Save Evidently report snapshot to workspace for UI visualization."""
+    if model_state["evidently_project"] is None:
+        return
+
+    try:
+        timestamp = datetime.now()
+        report.timestamp = timestamp
+        model_state["evidently_project"].add_report(report)
+        logger.info(f"Saved {report_type} report for batch {batch_id} to Evidently workspace")
+    except Exception as e:
+        logger.warning(f"Failed to save Evidently report: {e}")
 
 
 def preprocess(df: pd.DataFrame, fit: bool = False) -> pd.DataFrame:
@@ -147,12 +235,17 @@ def status():
 
 @app.post("/train", response_model=TrainResponse)
 def train(data: BatchData):
-    """Train models on training data btach."""
+    """Train models on training data batch."""
     df = pd.DataFrame(data.records)
     logger.info(f"Training on batch with {len(df)} records")
 
     if TARGET_COL not in df.columns:
         raise HTTPException(status_code=400, detail=f"Target column '{TARGET_COL}' not found in data")
+
+    # Store raw reference data for drift detection (before preprocessing)
+    reference_df = df.drop(columns=[TARGET_COL, *[c for c in DROP_COLS if c in df.columns]]).copy()
+    model_state["reference_data"] = reference_df
+    logger.info(f"Stored reference data with {len(reference_df)} records for drift monitoring")
 
     y = df[TARGET_COL].astype(int)
     df_processed = preprocess(df.drop(columns=[TARGET_COL]), fit=True)
@@ -206,6 +299,19 @@ def train(data: BatchData):
             "scaler": model_state["scaler"],
         }, f)
 
+    # Save reference data for persistence
+    ref_path = os.path.join(MODELS_DIR, "reference_data.pkl")
+    with open(ref_path, "wb") as f:
+        pickle.dump(reference_df, f)
+
+    # Create initial data quality report for reference data
+    try:
+        quality_report = Report(metrics=[DataQualityPreset()])
+        quality_report.run(reference_data=None, current_data=reference_df, column_mapping=column_mapping)
+        save_evidently_report(quality_report, data.batch_id or 0, "quality")
+    except Exception as e:
+        logger.warning(f"Failed to create data quality report: {e}")
+
     logger.info(f"Training complete. Best model: {model_state['best_model_name']} "
                 f"(RF F1={rf_f1:.4f}, MLP F1={mlp_f1:.4f})")
 
@@ -226,7 +332,37 @@ def predict(data: BatchData):
         raise HTTPException(status_code=400, detail="Model is not trained yet. Send training data first.")
 
     df = pd.DataFrame(data.records)
-    logger.info(f"Predicting batch_id={data.batch_id}, {len(df)} records")
+    batch_id = data.batch_id or 0
+    logger.info(f"Predicting batch_id={batch_id}, {len(df)} records")
+
+    # Prepare current batch data for drift detection (before preprocessing)
+    current_df = df.drop(columns=[c for c in DROP_COLS if c in df.columns]).copy()
+
+    # Check for data drift if reference data is available
+    reference_df = model_state.get("reference_data")
+    if reference_df is not None:
+        try:
+            drift_summary, drift_report = check_data_drift(reference_df, current_df, batch_id)
+
+            if drift_summary["drift_detected"]:
+                logger.warning(
+                    f"DATA DRIFT DETECTED in batch {batch_id}! "
+                    f"Drifted columns: {[d['column'] for d in drift_summary['drifted_columns']]}"
+                )
+                for col_drift in drift_summary["drifted_columns"]:
+                    logger.warning(
+                        f"  - Column '{col_drift['column']}': "
+                        f"drift_score={col_drift['drift_score']:.4f}, "
+                        f"test={col_drift['stattest_name']}"
+                    )
+            else:
+                logger.info(f"No significant data drift detected in batch {batch_id}")
+
+            # Save drift report to Evidently workspace for UI visualization
+            save_evidently_report(drift_report, batch_id, "drift")
+
+        except Exception as e:
+            logger.warning(f"Failed to check data drift: {e}")
 
     df_processed = preprocess(df, fit=False)
     feature_cols = get_feature_cols(df_processed)
@@ -244,10 +380,10 @@ def predict(data: BatchData):
     os.makedirs(STORAGE_PRED, exist_ok=True)
     result_df = pd.DataFrame(data.records)
     result_df["predict"] = predictions
-    pred_path = os.path.join(STORAGE_PRED, f"predictions_batch_{data.batch_id}.csv")
+    pred_path = os.path.join(STORAGE_PRED, f"predictions_batch_{batch_id}.csv")
     result_df.to_csv(pred_path, index=False)
 
-    logger.info(f"Batch {data.batch_id}: {sum(predictions)} dropouts out of {len(predictions)}")
+    logger.info(f"Batch {batch_id}: {sum(predictions)} dropouts out of {len(predictions)}")
 
     return PredictionResponse(
         batch_id=data.batch_id,
@@ -258,10 +394,17 @@ def predict(data: BatchData):
 
 @app.on_event("startup")
 def load_models():
-    """Try to load pre-trained models on startup."""
+    """Try to load pre-trained models and initialize Evidently on startup."""
+    # Initialize Evidently workspace
+    try:
+        model_state["evidently_project"] = init_evidently_workspace()
+    except Exception as e:
+        logger.warning(f"Failed to initialize Evidently workspace: {e}")
+
     rf_path = os.path.join(MODELS_DIR, "rf_model.pkl")
     mlp_path = os.path.join(MODELS_DIR, "mlp_model.pkl")
     prep_path = os.path.join(MODELS_DIR, "preprocessor.pkl")
+    ref_path = os.path.join(MODELS_DIR, "reference_data.pkl")
 
     if os.path.exists(rf_path) and os.path.exists(prep_path):
         try:
@@ -278,6 +421,15 @@ def load_models():
             logger.info("Loaded pre-trained models from disk")
         except Exception as e:
             logger.warning(f"Failed to load models: {e}")
+
+    # Load reference data for drift detection
+    if os.path.exists(ref_path):
+        try:
+            with open(ref_path, "rb") as f:
+                model_state["reference_data"] = pickle.load(f)
+            logger.info(f"Loaded reference data with {len(model_state['reference_data'])} records")
+        except Exception as e:
+            logger.warning(f"Failed to load reference data: {e}")
 
 
 if __name__ == "__main__":
