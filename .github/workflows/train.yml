@@ -63,3 +63,10 @@ jobs:
         with:
           name: model-artifacts
           path: models/
+
+      - name: Upload Evidently dashboards
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidently-dashboards
+          path: evidently_workspace/
