@@ -122,19 +122,30 @@ def check_data_drift(reference_df: pd.DataFrame, current_df: pd.DataFrame, batch
     return drift_summary, report
 
 
+EVIDENTLY_REPORTS_HTML = os.path.join(BASE_DIR, "evidently_reports")
+
+
 def save_evidently_report(report: Report, batch_id: int, report_type: str = "drift"):
-    """Save Evidently report snapshot to workspace for UI visualization."""
+    """Save Evidently report snapshot to workspace and as HTML."""
+    # Save to workspace (JSON snapshots for Evidently UI)
     ws = model_state["evidently_workspace"]
     project_id = model_state["evidently_project_id"]
-    if ws is None or project_id is None:
-        return
+    if ws is not None and project_id is not None:
+        try:
+            report.timestamp = datetime.now()
+            ws.add_report(project_id, report)
+            logger.info(f"Saved {report_type} report for batch {batch_id} to Evidently workspace")
+        except Exception as e:
+            logger.warning(f"Failed to save Evidently report to workspace: {e}")
 
+    # Save as standalone HTML (can be opened in any browser)
     try:
-        report.timestamp = datetime.now()
-        ws.add_report(project_id, report)
-        logger.info(f"Saved {report_type} report for batch {batch_id} to Evidently workspace")
+        os.makedirs(EVIDENTLY_REPORTS_HTML, exist_ok=True)
+        html_path = os.path.join(EVIDENTLY_REPORTS_HTML, f"{report_type}_batch_{batch_id}.html")
+        report.save_html(html_path)
+        logger.info(f"Saved {report_type} HTML report for batch {batch_id} to {html_path}")
     except Exception as e:
-        logger.warning(f"Failed to save Evidently report: {e}")
+        logger.warning(f"Failed to save HTML report: {e}")
 
 
 def preprocess(df: pd.DataFrame, fit: bool = False) -> pd.DataFrame:

@@ -24,8 +24,9 @@ models/*.pkl
 storage/raw/
 storage/predictions/
 
-# Evidently workspace
+# Evidently
 evidently_workspace/
+evidently_reports/
 
 # Logs
 *.log
