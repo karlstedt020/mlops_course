@@ -18,7 +18,7 @@ from sklearn.metrics import accuracy_score, f1_score, classification_report
 from evidently import ColumnMapping
 from evidently.report import Report
 from evidently.metric_preset import DataDriftPreset, DataQualityPreset
-from evidently.ui.workspace import Workspace, Project
+from evidently.ui.workspace import Workspace
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,7 +53,8 @@ model_state = {
     "metrics_history": [],
     "batch_count": 0,
     "reference_data": None,
-    "evidently_project": None,
+    "evidently_workspace": None,
+    "evidently_project_id": None,
 }
 
 # Evidently column mapping
@@ -63,7 +64,7 @@ column_mapping = ColumnMapping(
 )
 
 
-def init_evidently_workspace() -> Project:
+def init_evidently_workspace():
     """Initialize Evidently workspace and project for monitoring."""
     os.makedirs(EVIDENTLY_WORKSPACE, exist_ok=True)
     workspace = Workspace.create(EVIDENTLY_WORKSPACE)
@@ -73,7 +74,7 @@ def init_evidently_workspace() -> Project:
     project.save()
 
     logger.info(f"Initialized Evidently workspace at {EVIDENTLY_WORKSPACE}")
-    return project
+    return workspace, project.id
 
 
 def compute_reference_stats(df: pd.DataFrame) -> Dict[str, Any]:
@@ -123,13 +124,14 @@ def check_data_drift(reference_df: pd.DataFrame, current_df: pd.DataFrame, batch
 
 def save_evidently_report(report: Report, batch_id: int, report_type: str = "drift"):
     """Save Evidently report snapshot to workspace for UI visualization."""
-    if model_state["evidently_project"] is None:
+    ws = model_state["evidently_workspace"]
+    project_id = model_state["evidently_project_id"]
+    if ws is None or project_id is None:
         return
 
     try:
-        timestamp = datetime.now()
-        report.timestamp = timestamp
-        model_state["evidently_project"].add_report(report)
+        report.timestamp = datetime.now()
+        ws.add_report(project_id, report)
         logger.info(f"Saved {report_type} report for batch {batch_id} to Evidently workspace")
     except Exception as e:
         logger.warning(f"Failed to save Evidently report: {e}")
@@ -397,7 +399,9 @@ def load_models():
     """Try to load pre-trained models and initialize Evidently on startup."""
     # Initialize Evidently workspace
     try:
-        model_state["evidently_project"] = init_evidently_workspace()
+        ws, project_id = init_evidently_workspace()
+        model_state["evidently_workspace"] = ws
+        model_state["evidently_project_id"] = project_id
     except Exception as e:
         logger.warning(f"Failed to initialize Evidently workspace: {e}")
 
